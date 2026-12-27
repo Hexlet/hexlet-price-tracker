@@ -244,6 +244,26 @@ class CheckoutViewTest(TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertIn("email", response.json()["errors"])
 
+    def test_too_long_email_returns_field_error(self) -> None:
+        email = f"{'a' * 245}@example.com"
+        self.assertGreater(len(email), 254)
+
+        response = self.post_json(self.payload(email=email))
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("email", response.json()["errors"])
+        self.assertFalse(Payment.objects.exists())
+
+    def test_invalid_utf8_body_returns_400(self) -> None:
+        response = self.client.post(
+            CHECKOUT_URL,
+            data=b"\xff\xfe",
+            content_type="application/json",
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json(), {"error": "invalid_json"})
+
     def test_declined_payment_does_not_activate_subscription(self) -> None:
         response = self.post_json(
             self.payload(
@@ -316,6 +336,21 @@ class CheckoutViewTest(TestCase):
 
         self.assertEqual(response.status_code, 302)
         self.assertIn(reverse("users:login"), response["Location"])
+
+    def test_email_length_boundary(self) -> None:
+        domain = f"{'b' * 63}.{'c' * 63}.{'d' * 61}"
+        max_email = f"{'a' * 64}@{domain}"
+        self.assertEqual(len(max_email), 254)
+
+        accepted = self.post_json(self.payload(email=max_email))
+        self.assertEqual(accepted.status_code, 200)
+
+        too_long_domain = f"{'b' * 63}.{'c' * 63}.{'d' * 62}"
+        too_long_email = f"{'a' * 64}@{too_long_domain}"
+        self.assertEqual(len(too_long_email), 255)
+        rejected = self.post_json(self.payload(email=too_long_email))
+        self.assertEqual(rejected.status_code, 400)
+        self.assertIn("email", rejected.json()["errors"])
 
     def test_get_method_is_not_allowed(self) -> None:
         response = self.client.get(CHECKOUT_URL)

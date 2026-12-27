@@ -7,6 +7,7 @@ from django.core.validators import validate_email
 from pydantic import BaseModel, field_validator
 
 EXPIRY_RE = re.compile(r"^(\d{2})\s*/\s*(\d{2}|\d{4})$")
+MAX_EMAIL_LENGTH = 254
 
 BILLING_PERIODS = {"monthly", "annual"}
 BILLING_PERIOD_ALIASES = {"yearly": "annual"}
@@ -102,6 +103,8 @@ class CheckoutRequestDTO(BaseModel):
     @classmethod
     def validate_email(cls, value: str) -> str:
         value = value.strip()
+        if len(value) > MAX_EMAIL_LENGTH:
+            raise ValueError("Некорректный email.")
         try:
             validate_email(value)
         except DjangoValidationError as error:

@@ -57,7 +57,7 @@ def parse_checkout_command(request: HttpRequest) -> CheckoutCommand:
 
     try:
         raw_payload = json.loads(request.body or b"{}")
-    except json.JSONDecodeError as error:
+    except (json.JSONDecodeError, UnicodeDecodeError) as error:
         raise CheckoutRequestError(
             400,
             {"error": "invalid_json"},
