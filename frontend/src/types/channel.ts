@@ -1,3 +1,8 @@
+interface Growth30d {
+  abs: number;
+  percent: number;
+}
+
 interface Channel {
   id: number;
   name: string;
@@ -8,15 +13,17 @@ interface Channel {
   verified: boolean;
   country: string;
   imageUrl: string;
-  er: number;
-  growth30d: number;
+  er_percent: number;
+  growth_30d: Growth30d;
+  average_reach: number;
+  citation_index: number;
 }
 
 interface ChannelsProps {
   channels: Channel[];
 }
 
-type MainCharactersOfChannel = Pick<Channel, 'name' | 'username' | 'subscribers' | 'er' | 'growth30d'> 
+type MainCharactersOfChannel = Pick<Channel, 'name' | 'username' | 'subscribers' | 'er_percent' | 'growth_30d'>
 
 interface MainCharactersOfChannelAndColor extends MainCharactersOfChannel {
   color: string
@@ -52,13 +59,14 @@ interface ComparePageProps {
   channels: Channel[]
 }
 
-export type { Channel, 
-  ChannelsProps, 
-  Kpi, 
-  GrowthSubscribersData, 
-  MetricDef, 
+export type { Channel,
+  ChannelsProps,
+  Kpi,
+  GrowthSubscribersData,
+  MetricDef,
   ComparePageProps,
   MainCharactersOfChannel,
   MainCharactersOfChannelAndColor,
-  CollectionPageProps 
+  CollectionPageProps,
+  Growth30d
 };
