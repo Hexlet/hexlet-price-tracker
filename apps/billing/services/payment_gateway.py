@@ -1,3 +1,4 @@
+import hashlib
 import logging
 import uuid
 from abc import ABC, abstractmethod
@@ -32,6 +33,7 @@ class PaymentRequest:
     card_expiry: str
     card_cvc: str
     email: str
+    idempotency_key: str | None = None
 
 
 @dataclass(frozen=True)
@@ -63,9 +65,16 @@ class MockPaymentGateway(PaymentGateway):
                 transaction_id="",
                 decline_reason=DeclineReason.CARD_DECLINED,
             )
+        if request.idempotency_key is None:
+            transaction_id = f"mock-{uuid.uuid4().hex}"
+        else:
+            digest = hashlib.sha256(
+                request.idempotency_key.encode()
+            ).hexdigest()
+            transaction_id = f"mock-{digest}"
         return PaymentResult(
             succeeded=True,
-            transaction_id=f"mock-{uuid.uuid4().hex}",
+            transaction_id=transaction_id,
         )
 
 

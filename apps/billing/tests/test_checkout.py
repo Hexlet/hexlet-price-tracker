@@ -3,19 +3,26 @@ from typing import Any
 from unittest.mock import Mock, patch
 
 from django.contrib import admin
+from django.db import DatabaseError
 from django.test import Client, TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
 from apps.billing.admin import PaymentAdmin
-from apps.billing.dto.checkout_dto import CheckoutRequestDTO
+from apps.billing.dto.checkout_dto import (
+    CheckoutCommand,
+    CheckoutRequestDTO,
+)
 from apps.billing.models import (
     CheckoutIdempotency,
     Payment,
     Plan,
     Subscription,
 )
-from apps.billing.services.checkout_service import _request_hash
+from apps.billing.services.checkout_service import (
+    _request_hash,
+    checkout,
+)
 from apps.billing.services.payment_gateway import (
     DeclineReason,
     PaymentGateway,
@@ -582,6 +589,167 @@ class CheckoutViewTest(TestCase):
         self.assertEqual(first.status_code, 200)
         self.assertEqual(second.status_code, 409)
         self.assertEqual(second.json()["error"], "idempotency_in_progress")
+        self.assertEqual(gateway.charge.call_count, 1)
+
+    def test_persistence_failure_remembers_charge_and_replay_finalizes(
+        self,
+    ) -> None:
+        gateway = self.gateway_mock()
+
+        with patch(
+            "apps.billing.services.checkout_service.get_payment_gateway",
+            return_value=gateway,
+        ):
+            with patch(
+                "apps.billing.services.checkout_service.Payment.objects.create",
+                side_effect=DatabaseError("db failure"),
+            ):
+                first = self.post_json(
+                    self.payload(),
+                    idempotency_key="checkout-key-1",
+                )
+            record = CheckoutIdempotency.objects.get(key="checkout-key-1")
+            self.assertEqual(
+                record.status,
+                CheckoutIdempotency.Status.CHARGED,
+            )
+            self.assertEqual(record.provider, "mock")
+            self.assertEqual(
+                record.provider_transaction_id,
+                "txn-once",
+            )
+            self.assertFalse(Payment.objects.exists())
+
+            second = self.post_json(
+                self.payload(),
+                idempotency_key="checkout-key-1",
+            )
+
+        self.assertEqual(first.status_code, 503)
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(gateway.charge.call_count, 1)
+        record.refresh_from_db()
+        self.assertEqual(
+            record.status,
+            CheckoutIdempotency.Status.SUCCEEDED,
+        )
+        self.assertEqual(Payment.objects.count(), 1)
+        subscription = Subscription.objects.get(user=self.user)
+        self.assertEqual(subscription.plan, self.pro_plan)
+
+    def test_processing_key_blocks_checkout_with_other_key(self) -> None:
+        payload = CheckoutRequestDTO.model_validate(self.payload())
+        CheckoutIdempotency.objects.create(
+            user=self.user,
+            key="checkout-key-1",
+            request_hash=_request_hash(
+                self.pro_plan,
+                "monthly",
+                payload,
+            ),
+        )
+        gateway = self.gateway_mock()
+
+        with patch(
+            "apps.billing.services.checkout_service.get_payment_gateway",
+            return_value=gateway,
+        ):
+            response = self.post_json(
+                self.payload(),
+                idempotency_key="checkout-key-2",
+            )
+
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(
+            response.json()["error"],
+            "idempotency_in_progress",
+        )
+        self.assertEqual(gateway.charge.call_count, 0)
+        self.assertFalse(Payment.objects.exists())
+
+    def test_processing_key_blocks_checkout_without_key(self) -> None:
+        payload = CheckoutRequestDTO.model_validate(self.payload())
+        CheckoutIdempotency.objects.create(
+            user=self.user,
+            key="checkout-key-1",
+            request_hash=_request_hash(
+                self.pro_plan,
+                "monthly",
+                payload,
+            ),
+        )
+        gateway = self.gateway_mock()
+
+        with patch(
+            "apps.billing.services.checkout_service.get_payment_gateway",
+            return_value=gateway,
+        ):
+            response = self.post_json(self.payload())
+
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(
+            response.json()["error"],
+            "idempotency_in_progress",
+        )
+        self.assertEqual(gateway.charge.call_count, 0)
+        self.assertFalse(Payment.objects.exists())
+
+    def test_stale_processing_key_retries_with_same_provider_key(
+        self,
+    ) -> None:
+        payload = CheckoutRequestDTO.model_validate(self.payload())
+        record = CheckoutIdempotency.objects.create(
+            user=self.user,
+            key="checkout-key-1",
+            request_hash=_request_hash(
+                self.pro_plan,
+                "monthly",
+                payload,
+            ),
+        )
+        stale_time = timezone.now() - timedelta(minutes=11)
+        CheckoutIdempotency.objects.filter(pk=record.pk).update(
+            updated_at=stale_time
+        )
+        gateway = self.gateway_mock()
+
+        with patch(
+            "apps.billing.services.checkout_service.get_payment_gateway",
+            return_value=gateway,
+        ):
+            response = self.post_json(
+                self.payload(),
+                idempotency_key="checkout-key-1",
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(gateway.charge.call_count, 1)
+        self.assertEqual(
+            gateway.charge.call_args.args[0].idempotency_key,
+            f"checkout:{self.user.pk}:checkout-key-1",
+        )
+        record.refresh_from_db()
+        self.assertEqual(
+            record.status,
+            CheckoutIdempotency.Status.SUCCEEDED,
+        )
+        self.assertTrue(Payment.objects.exists())
+
+    def test_programming_error_in_persistence_is_not_masked(self) -> None:
+        gateway = self.gateway_mock()
+        command = CheckoutCommand(
+            payload=CheckoutRequestDTO.model_validate(self.payload()),
+            idempotency_key="checkout-key-1",
+        )
+
+        with patch(
+            "apps.billing.services.checkout_service.serialize_payment",
+            side_effect=TypeError("serialization bug"),
+        ):
+            with self.assertRaises(TypeError):
+                checkout(self.user, command, gateway=gateway)
+
+        self.assertFalse(Payment.objects.exists())
         self.assertEqual(gateway.charge.call_count, 1)
 
     def test_gateway_error_log_does_not_expose_payment_data(self) -> None:

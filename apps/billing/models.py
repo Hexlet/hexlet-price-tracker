@@ -325,8 +325,11 @@ class CheckoutIdempotency(models.Model):
 
     class Status(models.TextChoices):
         PROCESSING = "processing", "В обработке"
+        CHARGED = "charged", "Списано, требует сохранения"
         SUCCEEDED = "succeeded", "Успешен"
         FAILED = "failed", "Ошибка"
+
+    ACTIVE_STATUSES = (Status.PROCESSING, Status.CHARGED)
 
     user = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -347,6 +350,18 @@ class CheckoutIdempotency(models.Model):
         choices=Status.choices,
         default=Status.PROCESSING,
         verbose_name="Статус",
+    )
+    provider = models.CharField(
+        max_length=50,
+        blank=True,
+        default="",
+        verbose_name="Платёжный шлюз",
+    )
+    provider_transaction_id = models.CharField(
+        max_length=255,
+        blank=True,
+        default="",
+        verbose_name="ID транзакции провайдера",
     )
     payment = models.OneToOneField(
         Payment,
@@ -387,6 +402,13 @@ class CheckoutIdempotency(models.Model):
             models.UniqueConstraint(
                 fields=("user", "key"),
                 name="billing_checkout_idempotency_user_key_uniq",
+            ),
+            models.UniqueConstraint(
+                fields=("user",),
+                condition=models.Q(
+                    status__in=("processing", "charged"),
+                ),
+                name="billing_checkout_idempotency_active_user_uniq",
             ),
         )
 
