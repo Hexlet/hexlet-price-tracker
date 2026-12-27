@@ -107,9 +107,7 @@ def _request_hash(
     canonical = {
         "plan_code": plan.code,
         "billing_period": billing_period,
-        "card_number": payload.card.number,
-        "card_expiry": payload.card.expiry,
-        "card_cvc": payload.card.cvc,
+        "card_last4": payload.card.number[-4:],
         "email": payload.email,
     }
     encoded = json.dumps(
@@ -238,7 +236,11 @@ def checkout(
             )
         )
     except Exception as error:
-        logger.exception("Ошибка платёжного шлюза при списании")
+        logger.error(
+            "Ошибка платёжного шлюза при списании: provider=%s error_type=%s",
+            getattr(gateway, "provider", "unknown"),
+            type(error).__name__,
+        )
         message = "Платёжный шлюз недоступен."
         _store_failure(record, 503, message)
         raise PaymentGatewayError(message) from error

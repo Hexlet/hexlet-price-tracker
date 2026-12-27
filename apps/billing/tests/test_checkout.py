@@ -8,12 +8,14 @@ from django.urls import reverse
 from django.utils import timezone
 
 from apps.billing.admin import PaymentAdmin
+from apps.billing.dto.checkout_dto import CheckoutRequestDTO
 from apps.billing.models import (
     CheckoutIdempotency,
     Payment,
     Plan,
     Subscription,
 )
+from apps.billing.services.checkout_service import _request_hash
 from apps.billing.services.payment_gateway import (
     DeclineReason,
     PaymentGateway,
@@ -347,6 +349,64 @@ class CheckoutViewTest(TestCase):
         self.assertFalse(model_admin.has_change_permission(request))
         self.assertFalse(model_admin.has_delete_permission(request))
 
+    def test_request_hash_excludes_card_number_and_cvc(self) -> None:
+        first = CheckoutRequestDTO.model_validate(
+            self.payload(
+                card={
+                    "number": "4111111111111111",
+                    "expiry": "12/30",
+                    "cvc": "123",
+                }
+            )
+        )
+        second = CheckoutRequestDTO.model_validate(
+            self.payload(
+                card={
+                    "number": "4111110000091111",
+                    "expiry": "12/30",
+                    "cvc": "999",
+                }
+            )
+        )
+
+        self.assertEqual(
+            _request_hash(self.pro_plan, "monthly", first),
+            _request_hash(self.pro_plan, "monthly", second),
+        )
+
+    def test_same_idempotency_key_with_different_card_last4_conflicts(
+        self,
+    ) -> None:
+        gateway = self.gateway_mock()
+
+        with patch(
+            "apps.billing.services.checkout_service.get_payment_gateway",
+            return_value=gateway,
+        ):
+            first = self.post_json(
+                self.payload(),
+                idempotency_key="checkout-key-1",
+            )
+            second = self.post_json(
+                self.payload(
+                    card={
+                        "number": "4000000000000002",
+                        "expiry": "12/30",
+                        "cvc": "123",
+                    }
+                ),
+                idempotency_key="checkout-key-1",
+            )
+
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 409)
+        self.assertEqual(
+            second.json()["error"],
+            "idempotency_key_conflict",
+        )
+        self.assertEqual(gateway.charge.call_count, 1)
+        self.assertEqual(Payment.objects.count(), 1)
+
     def test_email_length_boundary(self) -> None:
         domain = f"{'b' * 63}.{'c' * 63}.{'d' * 61}"
         max_email = f"{'a' * 64}@{domain}"
@@ -523,6 +583,27 @@ class CheckoutViewTest(TestCase):
         self.assertEqual(second.status_code, 409)
         self.assertEqual(second.json()["error"], "idempotency_in_progress")
         self.assertEqual(gateway.charge.call_count, 1)
+
+    def test_gateway_error_log_does_not_expose_payment_data(self) -> None:
+        gateway = self.gateway_mock()
+        gateway.charge.side_effect = RuntimeError(
+            f"declined {VALID_CARD} cvc=123"
+        )
+
+        with (
+            patch(
+                "apps.billing.services.checkout_service.get_payment_gateway",
+                return_value=gateway,
+            ),
+            self.assertLogs(
+                "apps.billing.services.checkout_service", level="ERROR"
+            ) as captured,
+        ):
+            self.post_json(self.payload())
+
+        log_text = "\n".join(captured.output)
+        self.assertNotIn(VALID_CARD, log_text)
+        self.assertNotIn("cvc=123", log_text)
 
     def test_invalid_idempotency_key_returns_400(self) -> None:
         response = self.post_json(
