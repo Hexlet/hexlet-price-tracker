@@ -143,3 +143,8 @@ class PaymentAdmin(admin.ModelAdmin):
         self, request: HttpRequest, obj: Payment | None = None
     ) -> bool:
         return False
+
+    def has_delete_permission(
+        self, request: HttpRequest, obj: Payment | None = None
+    ) -> bool:
+        return False

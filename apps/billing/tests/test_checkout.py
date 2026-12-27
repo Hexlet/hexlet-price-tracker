@@ -2,10 +2,12 @@ from datetime import timedelta
 from typing import Any
 from unittest.mock import Mock, patch
 
+from django.contrib import admin
 from django.test import Client, TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
+from apps.billing.admin import PaymentAdmin
 from apps.billing.models import (
     CheckoutIdempotency,
     Payment,
@@ -336,6 +338,14 @@ class CheckoutViewTest(TestCase):
 
         self.assertEqual(response.status_code, 302)
         self.assertIn(reverse("users:login"), response["Location"])
+
+    def test_payment_admin_forbids_mutations(self) -> None:
+        model_admin = PaymentAdmin(Payment, admin.site)
+        request = Mock()
+
+        self.assertFalse(model_admin.has_add_permission(request))
+        self.assertFalse(model_admin.has_change_permission(request))
+        self.assertFalse(model_admin.has_delete_permission(request))
 
     def test_email_length_boundary(self) -> None:
         domain = f"{'b' * 63}.{'c' * 63}.{'d' * 61}"
