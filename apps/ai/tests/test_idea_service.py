@@ -169,6 +169,24 @@ def test_build_falls_back_when_ai_raises(mock_generate) -> None:
 
 @override_settings(AI_ENABLED=True, AI_API_KEY="test-key")
 @patch("apps.ai.parsing.generate")
+def test_refresh_saves_fallback_when_ai_returns_no_ideas(mock_generate) -> None:
+    mock_generate.return_value = '{"ideas": []}'
+    channel = make_channel()
+    make_post(channel, 1, "Пост про AI", views=900)
+    old = make_idea(channel, "Старая идея")
+
+    IdeaService(channel).refresh()
+
+    mock_generate.assert_called_once()
+    old.refresh_from_db()
+    assert old.status == PostIdea.Status.ARCHIVED
+    ideas = channel.post_ideas.filter(status=PostIdea.Status.NEW)
+    idea = ideas.get(source_signal="trend")
+    assert "Пост про AI" in idea.title
+
+
+@override_settings(AI_ENABLED=True, AI_API_KEY="test-key")
+@patch("apps.ai.parsing.generate")
 def test_ai_response_is_limited(mock_generate) -> None:
     channel = make_channel()
     mock_generate.return_value = (

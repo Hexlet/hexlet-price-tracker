@@ -38,6 +38,9 @@ class IdeaService:
         except AIUnavailable:
             return self._fallback_cards()
 
+        if not response.ideas:
+            return self._fallback_cards()
+
         return [self._card_from_ai(item) for item in response.ideas][
             :IDEAS_LIMIT
         ]
@@ -47,7 +50,11 @@ class IdeaService:
         cards = self.build()
 
         with transaction.atomic():
-            self.channel.post_ideas.filter(status=PostIdea.Status.NEW).update(
+            # Serialize refreshes even when the channel has no ideas yet.
+            channel = TelegramChannel.objects.select_for_update().get(
+                pk=self.channel.pk
+            )
+            channel.post_ideas.filter(status=PostIdea.Status.NEW).update(
                 status=PostIdea.Status.ARCHIVED
             )
 
@@ -55,7 +62,7 @@ class IdeaService:
             for card in cards:
                 saved.append(
                     PostIdea.objects.create(
-                        channel=self.channel,
+                        channel=channel,
                         title=card.title,
                         description=card.description,
                         rationale=card.rationale,
