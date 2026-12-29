@@ -1,6 +1,7 @@
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
+from celery.exceptions import Retry
 from django.core.cache import cache
 from django.db import IntegrityError, transaction
 from django.test import Client
@@ -420,6 +421,58 @@ def test_new_competitor_requires_parse_and_approval(
     assert entry.set.source_channel == source_channel
 
 
+def test_two_authors_share_one_competitor_parse(
+    client, author, outsider, source_channel, parser_queue
+) -> None:
+    other_source = TelegramChannel.objects.create(
+        channel_id=320003, title="Other channel"
+    )
+    ChannelModerator.objects.create(user=outsider, channel=other_source)
+    client.force_login(author)
+    first = submit_username(client, source_channel).json()["request_id"]
+    client.force_login(outsider)
+    second = submit_username(
+        client, other_source, "https://t.me/new_channel"
+    ).json()["request_id"]
+    assert first != second
+
+    parsed = TelegramChannel.objects.create(
+        channel_id=320004, title="News", username="New_Channel", is_public=False
+    )
+    data = normalize_channel_data(
+        {
+            "channel_id": parsed.channel_id,
+            "title": parsed.title,
+            "username": parsed.username,
+        }
+    )
+    fetch = AsyncMock(return_value=data)
+
+    def overlapping_fetch(username):
+        # Вторая задача стартует до записи статистики первой.
+        with (
+            patch("apps.parser.tasks._fetch_competitor", fetch),
+            pytest.raises(Retry),
+        ):
+            parse_competitor.run(second)
+        return fetch(username)
+
+    with patch("apps.parser.tasks._fetch_competitor", overlapping_fetch):
+        parse_competitor.run(first)
+    with patch("apps.parser.tasks._fetch_competitor", fetch):
+        parse_competitor.run(second)
+
+    fetch.assert_awaited_once_with("new_channel")
+    assert parsed.channelstats_set.count() == 1
+    assert (
+        ModerationRequest.objects.filter(
+            pk__in=[first, second], status="pending", channel_by=parsed
+        ).count()
+        == 2
+    )
+    assert not CompetitorEntry.objects.exists()
+
+
 def test_repeated_submission_reuses_pending_request(
     client,
     author,
@@ -550,17 +603,20 @@ def test_deleted_source_closes_queued_request(
     assert not CompetitorEntry.objects.exists()
 
 
-def test_failed_parse_does_not_leave_pending_request(
+def test_failed_parse_releases_channel_lock(
     client, author, source_channel, parser_queue
 ) -> None:
     client.force_login(author)
-    response = submit_username(client, source_channel)
-    request_id = response.json()["request_id"]
-    with patch("apps.parser.tasks._fetch_competitor", side_effect=ValueError):
-        with pytest.raises(ValueError):
-            parse_competitor.run(request_id)
+    with patch(
+        "apps.parser.tasks._fetch_competitor", side_effect=ValueError
+    ) as fetch:
+        for _ in range(2):
+            response = submit_username(client, source_channel)
+            with pytest.raises(ValueError):
+                parse_competitor.run(response.json()["request_id"])
 
-    assert ModerationRequest.objects.get(pk=request_id).status == "rejected"
+    assert fetch.await_count == 2
+    assert ModerationRequest.objects.filter(status="rejected").count() == 2
     assert not CompetitorEntry.objects.exists()
 
 
