@@ -1,13 +1,19 @@
 import asyncio
 import logging
+from datetime import timedelta
+from time import monotonic
 
 from asgiref.sync import sync_to_async
-from celery import chord, group, shared_task
-from django.db import DatabaseError, IntegrityError
+from celery import Task, chord, group, shared_task
+from django.conf import settings
+from django.core.cache import cache
+from django.db import DatabaseError, IntegrityError, transaction
 from django.utils import timezone
+from redis.exceptions import RedisError
 from telethon import TelegramClient
 from telethon.sessions import StringSession
 
+from apps.admin.moderation.models import ModerationRequest
 from apps.parser.models import ChannelStats, Post, TelegramChannel
 from apps.parser.parser import tg_parser
 from apps.parser.services.analysis import PostAnalysisService
@@ -128,6 +134,105 @@ def save_channel_stats(
         f"Stats for channel {channel.title} saved: "
         f"participants={current_count}, growth={daily_growth}"
     )
+
+
+async def _fetch_competitor(username: str) -> ParsedChannelData:
+    api_id, api_hash, session = get_telegram_credentials(require_session=True)
+    client = TelegramClient(StringSession(session), api_id, api_hash)
+    try:
+        await client.connect()
+        return normalize_channel_data(await tg_parser(username, client))
+    finally:
+        await client.disconnect()
+
+
+def fail_competitor_request(request_id: int, reason: str) -> None:
+    ModerationRequest.objects.filter(
+        pk=request_id, status="pending", channel_by__isnull=True
+    ).update(
+        status="rejected", reject_reason=reason, resolved_at=timezone.now()
+    )
+
+
+def _pending_competitor_request(
+    request_id: int, *, lock: bool = False
+) -> ModerationRequest | None:
+    pending = ModerationRequest.objects.filter(
+        pk=request_id, status="pending", channel_by__isnull=True
+    )
+    if lock:
+        pending = pending.select_for_update()
+    submission = pending.first()
+    if submission is not None and submission.competitor_source_id is None:
+        fail_competitor_request(request_id, "Канал автора удалён")
+        return None
+    return submission
+
+
+# Воркер должен завершиться раньше, чем истечёт блокировка в Redis.
+_PARSE_TIME_LIMIT = 600
+_LOCK_TIMEOUT = _PARSE_TIME_LIMIT + 60
+
+
+@shared_task(
+    bind=True,
+    rate_limit="5/m",
+    max_retries=None,
+    autoretry_for=(RedisError,),
+    retry_backoff=15,
+    soft_time_limit=_PARSE_TIME_LIMIT - 30,
+    time_limit=_PARSE_TIME_LIMIT,
+)
+def parse_competitor(self: Task[[int], None], request_id: int) -> None:
+    """Заполняет заявку после парсинга, оставляя публикацию модератору."""
+    submission = _pending_competitor_request(request_id)
+    if submission is None:
+        return
+
+    # Имя нормализовано при подаче заявки. Парсер пишет реакции уже
+    # внутри tg_parser, поэтому блокируем канал до обращения к Telegram.
+    username = submission.channel_identifier
+    lock_key = f"parser:competitor:{username}"
+    deadline = monotonic() + _PARSE_TIME_LIMIT
+    if not cache.add(lock_key, request_id, timeout=_LOCK_TIMEOUT):
+        raise self.retry(countdown=15)
+
+    try:
+        # За время ожидания другой воркер мог успешно обновить канал.
+        cooldown = timedelta(hours=settings.PARSER_COOLDOWN_HOURS)
+        since = min(submission.created_at, timezone.now() - cooldown)
+        channel = (
+            TelegramChannel.objects.filter(
+                username__iexact=username, channelstats__parsed_at__gte=since
+            )
+            .order_by("-channelstats__parsed_at")
+            .first()
+        )
+        data = None
+        if channel is None:
+            data = asyncio.run(_fetch_competitor(username))
+
+        with transaction.atomic():
+            current = _pending_competitor_request(request_id, lock=True)
+            if current is None:
+                return
+
+            if data is not None:
+                # BaseParser уже создал непубличную запись при парсинге.
+                channel = TelegramChannel.objects.select_for_update().get(
+                    channel_id=data["channel_id"]
+                )
+                save_channel_data(channel, data)
+                save_channel_stats(channel, data)
+            current.channel_by = channel
+            current.save(update_fields=["channel_by"])
+    except Exception:
+        log.exception("Ошибка парсинга конкурента по заявке %s", request_id)
+        fail_competitor_request(request_id, "Не удалось получить данные канала")
+        raise
+    finally:
+        if monotonic() < deadline:
+            cache.delete(lock_key)
 
 
 @shared_task
