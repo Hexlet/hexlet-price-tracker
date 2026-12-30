@@ -51,6 +51,7 @@ urlpatterns = [
     path("dashboard/", include("apps.homepage.urls")),
     path("billing/", include("apps.billing.urls")),
     path("ai-cabinet/", include("apps.ai.urls")),
+    path("author/", include("apps.ai.author_urls")),
     path("auth/", include("apps.users.urls")),
     path("group/", include("apps.group_channels.urls")),
     path("blog/", include("apps.blog.urls")),
