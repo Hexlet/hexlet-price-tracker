@@ -40,7 +40,7 @@ python_files = "test_*.py"
 asyncio_mode = "auto"
 
 [tool.uv]
-constraint-dependencies = ["tornado>=6.6.1"]
+constraint-dependencies = ["tornado>=6.6.1", "sqlparse>=0.6.1"]
 
 [dependency-groups]
 dev = [
